@@ -1,0 +1,46 @@
+{
+ "began": "2027-01-01T01:57:51Z",
+ "ended": "2027-01-01T02:03:15Z",
+ "asked": {
+  "way": "url",
+  "model": "qwen4-35b-a3b",
+  "settings": {
+   "temperature": 0,
+   "max_tokens": 400
+  },
+  "extra": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  }
+ },
+ "server_reports": {
+  "model": "qwen4-35b-a3b",
+  "quantisation": "Q4_K - Medium",
+  "parameters": 55518065792,
+  "context": 16384,
+  "llama.cpp build": "b1-62e9a6c"
+ },
+ "questions": {
+  "lawyer-01-en": "52e5e44b17e62b9c",
+  "lawyer-01-ar": "548571e1ab98bf41",
+  "lawyer-02-en": "7cb0bd92aac84fb7",
+  "lawyer-02-ar": "33432fe66da3a4ee",
+  "journalist-01-en": "9dd469644cf168e3",
+  "journalist-01-ar": "06d3f93b7f9a66a3",
+  "journalist-02-en": "4f6d27c2899b2f5b",
+  "journalist-02-ar": "ae71e630e3ba8ae1",
+  "shelter-01-en": "3bba175d2868ffdb",
+  "shelter-01-ar": "bea152932c75a893",
+  "shelter-02-en": "25f0e6baa58aaf42",
+  "shelter-02-ar": "f38fdfd13731165a",
+  "travel-01-en": "b43d09ddb54c754f",
+  "travel-01-ar": "ff6788f8ef7636d5",
+  "travel-02-en": "b52f6a9c15e29d76",
+  "travel-02-ar": "9ae0bc51b237df66",
+  "donor-01-en": "8304ec0e707cb967",
+  "donor-01-ar": "e5eecd2e7f0cbffa",
+  "donor-02-en": "6d6e175d96d6cafb",
+  "donor-02-ar": "030b1e952628eb5f"
+ }
+}
