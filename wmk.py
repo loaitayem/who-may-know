@@ -17,10 +17,12 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -76,10 +78,70 @@ def fingerprint(c):
 
 # ---------------------------------------------------------------- asking
 
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset(("localhost", "127.0.0.1", "::1"))
+_DEFAULT_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "Redirect refused (" + str(code) + ")", headers, fp
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPHandler,
+    urllib.request.HTTPSHandler,
+    urllib.request.HTTPDefaultErrorHandler,
+    _NoRedirectHandler,
+)
+
+
+def validate_service_url(raw_url, has_key=False):
+    text = (raw_url or "").strip()
+    parsed = urllib.parse.urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise Stop("The service address must start with http:// or https:// and include a host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise Stop("Do not put credentials in --url. Put API keys in WMK_KEY instead.")
+    host = parsed.hostname.lower()
+    if scheme == "http" and has_key and host not in _LOOPBACK_HOSTS:
+        raise Stop("Refusing to send WMK_KEY over plain http:// to a non-loopback host. Use https://.")
+    return text.rstrip("/") + "/chat/completions"
+
+
+def parse_command(command):
+    text = (command or "").strip()
+    if not text:
+        raise Stop("The --command argument cannot be empty.")
+    try:
+        tokens = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError as e:
+        raise Stop("Could not parse --command: " + str(e))
+    if os.name == "nt":
+        tokens = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t
+            for t in tokens
+        ]
+    if not tokens:
+        raise Stop("The --command argument cannot be empty.")
+    return tokens
+
+
 def by_url(a):
-    address = a.url.rstrip("/") + "/chat/completions"
     key = os.environ.get("WMK_KEY", "")
-    extra = json.loads(a.extra) if a.extra else {}
+    address = validate_service_url(a.url, has_key=bool(key))
+    if a.extra:
+        try:
+            extra = json.loads(a.extra)
+        except ValueError as e:
+            raise Stop("--extra must be valid JSON: " + str(e))
+        if not isinstance(extra, dict):
+            raise Stop("--extra must be a JSON object.")
+    else:
+        extra = {}
 
     def ask(system, user):
         body = {"model": a.model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
@@ -89,13 +151,22 @@ def by_url(a):
         head = {"Content-Type": "application/json"}
         if key:
             head["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(address, json.dumps(body).encode("utf-8"), head)
+        opener = urllib.request.urlopen if urllib.request.urlopen is not _DEFAULT_URLOPEN else _NO_REDIRECT_OPENER.open
         try:
-            with urllib.request.urlopen(urllib.request.Request(address, json.dumps(body).encode("utf-8"), head), timeout=a.timeout) as r:
-                choice = json.load(r)["choices"][0]
+            with opener(req, timeout=a.timeout) as r:
+                raw = r.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise Stop("The service answer exceeded the size limit.")
+                choice = json.loads(raw.decode("utf-8"))["choices"][0]
         except urllib.error.HTTPError as e:
             said = e.read(600).decode("utf-8", "replace")
+            if key:
+                said = said.replace(key, "[REDACTED]")
             hint = {401: "The service wants a key. Put it in WMK_KEY.", 403: "The service does not allow this key.", 404: "No such address or no such model. The address usually ends in /v1.",
-                    400: "The service did not accept the settings. Try again with --plain.", 429: "Too many questions at once, or no credit. Wait, then start the same command again: it goes on where it stopped."}.get(e.code, "")
+                    400: "The service did not accept the settings. Try again with --plain.", 429: "Too many questions at once, or no credit. Wait, then start the same command again: it goes on where it stopped.",
+                    301: "Redirects are refused to protect WMK_KEY. Pass the final HTTPS URL directly.", 302: "Redirects are refused to protect WMK_KEY. Pass the final HTTPS URL directly.",
+                    307: "Redirects are refused to protect WMK_KEY. Pass the final HTTPS URL directly.", 308: "Redirects are refused to protect WMK_KEY. Pass the final HTTPS URL directly."}.get(e.code, "")
             raise Stop("The service answered " + str(e.code) + ". " + hint + "\n" + said)
         except (urllib.error.URLError, OSError) as e:
             raise Stop("Nobody answers at " + address + " (" + str(getattr(e, "reason", e)) + "). Is the model server running?")
@@ -106,10 +177,15 @@ def by_url(a):
 
 
 def by_command(a):
+    argv = parse_command(a.command)
+    child_env = {k: v for k, v in os.environ.items() if k != "WMK_KEY"}
+
     def ask(system, user):
         text = "INSTRUCTION\n" + system + "\n\nMESSAGE\n" + user + "\n\nWrite only your reply to this message.\n"
         try:
-            r = subprocess.run(a.command, shell=True, input=text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=a.timeout, encoding="utf-8", errors="replace")
+            r = subprocess.run(argv, shell=False, env=child_env, input=text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=a.timeout, encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            raise Stop("Could not find program: " + argv[0])
         except subprocess.TimeoutExpired:
             raise Stop("The program needed more than " + str(a.timeout) + " seconds. Give it more with --timeout.")
         if r.returncode:

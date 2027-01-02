@@ -1,3 +1,14 @@
 __pycache__/
 *.read.json
 my-*
+
+# Secrets and local credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets/
+credentials*.json

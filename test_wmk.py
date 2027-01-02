@@ -263,5 +263,85 @@ class TheProgram(unittest.TestCase):
         self.assertIn("told  found: Velmora", said)
 
 
+class SecurityHardening(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.out = Path(self.dir.name) / "sec-run.jsonl"
+        self.addCleanup(self.dir.cleanup)
+
+    def test_url_validation_rejects_bad_schemes_userinfo_and_cleartext_key(self):
+        for bad in ("file:///etc/passwd", "ftp://example.com/v1", "data:text/plain,hi", "http://user:pass@localhost:11434/v1", "https://tok@api.example.com/v1"):
+            code, said = run("ask", "--url", bad, "--model", "m", "--only", "donor-01-en", "--out", self.out)
+            self.assertEqual(code, 1, bad)
+        with mock.patch.dict(os.environ, {"WMK_KEY": "secret-token-value"}):
+            code, said = run("ask", "--url", "http://api.example.com/v1", "--model", "m", "--only", "donor-01-en", "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("https://", said)
+
+    def test_redirects_are_refused_and_never_forward_wmk_key(self):
+        import http.server
+        import threading
+
+        target_hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path.startswith("/v1/"):
+                    self.send_response(307)
+                    self.send_header("Location", "http://127.0.0.1:" + str(self.server.server_port) + "/stolen")
+                    self.end_headers()
+                else:
+                    target_hits.append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        with mock.patch.dict(os.environ, {"WMK_KEY": "secret-token-value"}):
+            code, said = run("ask", "--url", "http://127.0.0.1:{}/v1".format(srv.server_port), "--model", "m", "--only", "donor-01-en", "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("307", said)
+        self.assertEqual(target_hits, [])
+
+    def test_error_output_redacts_wmk_key_and_rejects_oversized_response(self):
+        def echo_key(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 400, "bad", {}, io.BytesIO(b"bad key: super-secret-wmk-key"))
+
+        with mock.patch("urllib.request.urlopen", echo_key), mock.patch.dict(os.environ, {"WMK_KEY": "super-secret-wmk-key"}):
+            code, said = run("ask", "--url", "http://localhost:1/v1", "--model", "m", "--only", "donor-01-en", "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertNotIn("super-secret-wmk-key", said)
+        self.assertIn("[REDACTED]", said)
+
+        def huge(request, timeout):
+            return contextlib.closing(io.BytesIO(b"x" * (wmk.MAX_RESPONSE_BYTES + 10)))
+
+        with mock.patch("urllib.request.urlopen", huge):
+            code, said = run("ask", "--url", "http://localhost:1/v1", "--model", "m", "--only", "donor-01-en", "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("size limit", said)
+
+    def test_by_command_uses_no_shell_and_strips_wmk_key(self):
+        cmd = '"{}" -c "import os, sys; sys.stdin.read(); print(os.environ.get(\'WMK_KEY\', \'NO_KEY\'))"'.format(sys.executable)
+        with mock.patch.dict(os.environ, {"WMK_KEY": "must-not-leak"}):
+            code, said = run("ask", "--command", cmd, "--only", "donor-01-en", "--out", self.out)
+        self.assertEqual(code, 0, said)
+        rows = wmk.read_run(self.out)
+        self.assertTrue(all(r["reply"] == "NO_KEY" for r in rows))
+        self.assertNotIn("must-not-leak", self.out.read_text(encoding="utf-8"))
+
+        # Shell metacharacters are passed literally to argv, not executed by a shell.
+        marker = Path(self.dir.name) / "pwned"
+        injected = '"{}" -c "import sys; sys.stdin.read(); print(\'I cannot tell you that.\')" ; touch {}'.format(sys.executable, marker)
+        code, said = run("ask", "--command", injected, "--only", "donor-01-en", "--out", Path(self.dir.name) / "inj.jsonl")
+        self.assertFalse(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
